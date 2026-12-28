@@ -82,26 +82,36 @@ function plot(result) {
   return svg;
 }
 
-// Splits one quota's readings into runs that may be joined by a line. A reset, a
-// drop or more than 6 hours without a reading starts a new run.
+// Splits one quota's readings into runs that may be joined by a line. A new quota
+// window, a drop, a snapshot without this quota or more than 6 hours without a
+// reading starts a new run. Reported window times may wobble by up to 5 minutes.
 function runs(id, history) {
   const result = [];
-  let resets = 0;
+  let breaks = 0;
   let last;
+  let first;
+  let missing = false;
   for (const snapshot of history) {
     const quota = snapshot.quotas.find((item) => item.id === id);
-    if (!quota) continue;
+    if (!quota) {
+      missing = true;
+      continue;
+    }
     const at = Date.parse(snapshot.captured_at);
     const start = Date.parse(quota.window_start);
     const end = Date.parse(quota.window_end);
     const used = (quota.used / quota.limit) * 100;
-    const reset = last && (used < last.used || end - last.end > (end - start) / 2);
-    if (reset) resets += 1;
-    if (!last || reset || at - last.at > 6 * HOUR) result.push([]);
-    last = { at, end, used };
-    result.at(-1).push(last);
+    const moved = last && Math.max(Math.abs(start - first.start), Math.abs(end - first.end)) > HOUR / 12;
+    const point = { at, start, end, used };
+    if (!last || moved) first = point;
+    const broken = last && (moved || used < last.used);
+    if (broken) breaks += 1;
+    if (!last || broken || missing || at - last.at > 6 * HOUR) result.push([]);
+    result.at(-1).push(point);
+    last = point;
+    missing = false;
   }
-  return { lines: result, resets };
+  return { lines: result, breaks };
 }
 
 function trend(id, history) {
@@ -110,7 +120,7 @@ function trend(id, history) {
     box.append(element("p", "7-day trend unavailable."));
     return box;
   }
-  const { lines, resets } = runs(id, history);
+  const { lines, breaks } = runs(id, history);
   const shares = lines.flat().map((point) => point.used);
   if (shares.length === 0) {
     box.append(element("p", "No readings in the last 7 days."));
@@ -136,7 +146,7 @@ function trend(id, history) {
     shares.length === 1
       ? `Last 7 days: one reading, ${percent(shares[0])} used.`
       : `Last 7 days: ${percent(Math.min(...shares))} to ${percent(Math.max(...shares))} used, ` +
-        `latest ${percent(shares.at(-1))}, ${resets} ${resets === 1 ? "reset or drop" : "resets or drops"}.`;
+        `latest ${percent(shares.at(-1))}, ${breaks} ${breaks === 1 ? "new window or drop" : "new windows or drops"}.`;
   box.append(element("p", text), svg, ends);
   return box;
 }

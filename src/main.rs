@@ -250,7 +250,8 @@ fn load_or_create_token(path: &Path) -> Result<String, AnyError> {
     }
 }
 
-/// Refuses unknown hosts, remote writes and cross-origin requests, then adds security headers.
+/// Refuses unknown hosts, writes through the extra host name and cross-origin requests,
+/// then adds security headers.
 async fn guard(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
     let mut response = match refusal(&app, &request) {
         Some(message) => (StatusCode::FORBIDDEN, message).into_response(),
@@ -280,16 +281,18 @@ fn refusal(app: &App, request: &Request) -> Option<&'static str> {
         return Some("Exactly one Host header is required\n");
     };
     let is_https_host = app.https_host.as_deref() == Some(host);
-    // A proxy such as Tailscale Serve passes on the Host its client chose, so a
-    // loopback Host counts as local only when no proxy forwarded the request.
-    let forwarded =
-        headers.contains_key("x-forwarded-for") || headers.contains_key("x-forwarded-host");
+    // An HTTP proxy such as Tailscale Serve passes on the Host its client chose, so
+    // a loopback Host counts as local only without forwarding headers. A raw TCP
+    // relay adds none and cannot be told apart from a local client.
+    let forwarded = headers
+        .keys()
+        .any(|name| name == "forwarded" || name.as_str().starts_with("x-forwarded-"));
     let is_local = app.hosts.iter().any(|allowed| allowed == host) && !forwarded;
     if !(is_local || is_https_host) || request.uri().authority().is_some_and(|a| a != host) {
         return Some("Host is not allowed\n");
     }
     if !is_local && request.method() != Method::GET && request.method() != Method::HEAD {
-        return Some("Writes are accepted only on this computer\n");
+        return Some("Writes are not accepted through this host name\n");
     }
     let scheme = if is_https_host { "https" } else { "http" };
     if headers.contains_key("origin")
@@ -297,10 +300,16 @@ fn refusal(app: &App, request: &Request) -> Option<&'static str> {
     {
         return Some("Cross-origin requests are not allowed\n");
     }
+    if headers.keys().any(|name| {
+        name.as_str().starts_with("sec-fetch-") && single(headers, name.as_str()).is_none()
+    }) {
+        return Some("Sec-Fetch headers must not repeat\n");
+    }
     // Following a link to the page is fine. Any other cross-site request is not.
     let site = headers.get("sec-fetch-site");
     let same_origin = site.is_none_or(|site| site == "same-origin" || site == "none");
-    let opens_page = request.uri().path() == "/"
+    let opens_page = request.method() == Method::GET
+        && request.uri().path() == "/"
         && headers
             .get("sec-fetch-mode")
             .is_some_and(|mode| mode == "navigate");
