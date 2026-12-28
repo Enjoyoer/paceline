@@ -2,6 +2,9 @@
 
 const SVG = "http://www.w3.org/2000/svg";
 const PLOT = { width: 300, height: 150 };
+const TREND = { width: 300, height: 48 };
+const HOUR = 3600000;
+const WEEK = 7 * 24 * HOUR;
 
 // Linear pace: the share of the limit that even use would have reached when the
 // snapshot was captured. All results are percentages of the limit.
@@ -32,6 +35,14 @@ const time = (value) =>
     minute: "2-digit",
     timeZoneName: "short",
   });
+
+function countdown(end) {
+  const minutes = Math.ceil((end - Date.now()) / 60000);
+  if (minutes <= 0) return "This quota has reset since the snapshot.";
+  const [days, hours] = [Math.floor(minutes / 1440), Math.floor(minutes / 60) % 24];
+  if (days) return `Resets in ${days}d ${hours}h`;
+  return hours ? `Resets in ${hours}h ${minutes % 60}m` : `Resets in ${minutes}m`;
+}
 
 // Snapshot text only ever reaches the page through textContent or attributes.
 function element(name, text, className) {
@@ -71,7 +82,66 @@ function plot(result) {
   return svg;
 }
 
-function card(quota, capturedAt) {
+// Splits one quota's readings into runs that may be joined by a line. A reset, a
+// drop or more than 6 hours without a reading starts a new run.
+function runs(id, history) {
+  const result = [];
+  let resets = 0;
+  let last;
+  for (const snapshot of history) {
+    const quota = snapshot.quotas.find((item) => item.id === id);
+    if (!quota) continue;
+    const at = Date.parse(snapshot.captured_at);
+    const start = Date.parse(quota.window_start);
+    const end = Date.parse(quota.window_end);
+    const used = (quota.used / quota.limit) * 100;
+    const reset = last && (used < last.used || end - last.end > (end - start) / 2);
+    if (reset) resets += 1;
+    if (!last || reset || at - last.at > 6 * HOUR) result.push([]);
+    last = { at, end, used };
+    result.at(-1).push(last);
+  }
+  return { lines: result, resets };
+}
+
+function trend(id, history) {
+  const box = element("div", undefined, "trend");
+  if (!history) {
+    box.append(element("p", "7-day trend unavailable."));
+    return box;
+  }
+  const { lines, resets } = runs(id, history);
+  const shares = lines.flat().map((point) => point.used);
+  if (shares.length === 0) {
+    box.append(element("p", "No readings in the last 7 days."));
+    return box;
+  }
+  const { width, height } = TREND;
+  const now = Date.now();
+  const place = ({ at, used }) => {
+    const x = Math.min(1, Math.max(0, 1 - (now - at) / WEEK)) * width;
+    return `${x.toFixed(1)} ${(height - (Math.min(used, 100) / 100) * height).toFixed(1)}`;
+  };
+  const joined = lines.filter((line) => line.length > 1).map((line) => `M${line.map(place).join("L")}`);
+  const alone = lines.filter((line) => line.length === 1).map((line) => `M${place(line[0])}h0`);
+  const svg = shape("svg", { viewBox: `0 0 ${width} ${height}`, "aria-hidden": "true" });
+  svg.append(
+    shape("rect", { class: "field", width, height }),
+    shape("path", { d: joined.join("") }),
+    shape("path", { class: "alone", d: alone.join("") }),
+  );
+  const ends = element("div", undefined, "window");
+  ends.append(element("span", "7 days ago"), element("span", "Now"));
+  const text =
+    shares.length === 1
+      ? `Last 7 days: one reading, ${percent(shares[0])} used.`
+      : `Last 7 days: ${percent(Math.min(...shares))} to ${percent(Math.max(...shares))} used, ` +
+        `latest ${percent(shares.at(-1))}, ${resets} ${resets === 1 ? "reset or drop" : "resets or drops"}.`;
+  box.append(element("p", text), svg, ends);
+  return box;
+}
+
+function card(quota, capturedAt, history) {
   const result = pace(quota, capturedAt);
   const article = element("article", undefined, isOver(result) ? "over" : "");
   const range = element("div", undefined, "window");
@@ -87,16 +157,18 @@ function card(quota, capturedAt) {
   ]) {
     facts.append(element("dt", term), element("dd", value));
   }
+  const end = Date.parse(quota.window_end);
+  const left = element("p", countdown(end), "left");
+  left.dataset.end = end;
   article.append(
     element("h2", quota.label),
     element("p", verdict(result), "verdict"),
+    left,
     plot(result),
     range,
     facts,
+    trend(quota.id, history),
   );
-  if (Date.parse(quota.window_end) <= Date.now()) {
-    article.append(element("p", "This quota has reset since the snapshot.", "ended"));
-  }
   return article;
 }
 
@@ -106,6 +178,17 @@ function summarize(snapshot) {
   if (over === 0) return total === 1 ? "Your quota is within pace" : `All ${total} quotas are within pace`;
   if (total === 1) return "Your quota is over pace";
   return `${over} of ${total} quotas ${over === 1 ? "is" : "are"} over pace`;
+}
+
+// Null means the history could not be read. Made-up and real readings never mix.
+async function readHistory(synthetic) {
+  try {
+    const response = await fetch("/api/history");
+    if (!response.ok) return null;
+    return (await response.json()).filter((snapshot) => snapshot.synthetic === synthetic);
+  } catch {
+    return null;
+  }
 }
 
 async function show() {
@@ -120,7 +203,8 @@ async function show() {
     }
     if (!response.ok) throw new Error("Unexpected response");
     const snapshot = await response.json();
-    const cards = snapshot.quotas.map((quota) => card(quota, snapshot.captured_at));
+    const history = await readHistory(snapshot.synthetic);
+    const cards = snapshot.quotas.map((quota) => card(quota, snapshot.captured_at, history));
     document.getElementById("quotas").replaceChildren(...cards);
     summary.textContent = summarize(snapshot);
     captured.textContent = `Captured ${time(snapshot.captured_at)}`;
@@ -133,3 +217,8 @@ async function show() {
 }
 
 show();
+setInterval(() => {
+  for (const left of document.querySelectorAll(".left")) {
+    left.textContent = countdown(Number(left.dataset.end));
+  }
+}, 30000);

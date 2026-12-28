@@ -1,11 +1,11 @@
-//! Paceline: stores the latest quota snapshot and serves one read-only page.
+//! Paceline: stores quota snapshots and serves one read-only page.
 
 #[cfg(not(unix))]
 compile_error!("Paceline relies on Unix file permissions and supports Linux and macOS only.");
 
 use std::{
     collections::HashSet,
-    env,
+    env::{self, VarError},
     error::Error,
     fs::{self, DirBuilder, OpenOptions},
     io::{ErrorKind, Write},
@@ -20,15 +20,16 @@ use axum::{
     Router,
     body::Bytes,
     extract::{DefaultBodyLimit, FromRequest, Request, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::get,
 };
-use chrono::DateTime;
+use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use jsonschema::Validator;
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use subtle::ConstantTimeEq;
 
 const DEFAULT_PORT: u16 = 4780;
@@ -62,31 +63,66 @@ struct Quota {
 struct App {
     db: Mutex<Connection>,
     schema: Validator,
-    token: String,
+    /// None in demo mode, which accepts no uploads.
+    token: Option<String>,
     hosts: [String; 2],
+    /// The one extra name that may read, but never write, through an HTTPS proxy.
+    https_host: Option<String>,
 }
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), AnyError> {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    let demo = match args.as_slice() {
+        [] => false,
+        [arg] if arg == "--demo" => true,
+        _ => return Err("The only argument Paceline accepts is --demo".into()),
+    };
     let port = match env::var("PACELINE_PORT") {
         Ok(value) => value
             .parse()
             .map_err(|_| "PACELINE_PORT must be a port number")?,
         Err(_) => DEFAULT_PORT,
     };
-    let dir = data_dir()?;
-    prepare_private_dir(&dir)?;
-    let token_path = dir.join("token");
-    let token = load_or_create_token(&token_path)?;
-    let db = Connection::open(dir.join("paceline.sqlite3"))?;
+    let https_host = match env::var("PACELINE_HTTPS_HOST") {
+        Ok(name) if is_dns_name(&name) => Some(name),
+        Err(VarError::NotPresent) => None,
+        _ => {
+            return Err(
+                "PACELINE_HTTPS_HOST must be one lowercase DNS name, without scheme or port".into(),
+            );
+        }
+    };
+    let schema = jsonschema::validator_for(&serde_json::from_str(SCHEMA)?)
+        .map_err(|error| error.to_string())?;
+    let (mut db, token, note) = if demo {
+        let note = "Demo mode: made-up data, kept in memory only. Uploads are off.".to_owned();
+        (Connection::open_in_memory()?, None, note)
+    } else {
+        let dir = data_dir()?;
+        prepare_private_dir(&dir)?;
+        let token_path = dir.join("token");
+        let token = load_or_create_token(&token_path)?;
+        let note = format!("Write token file: {}", token_path.display());
+        (
+            Connection::open(dir.join("paceline.sqlite3"))?,
+            Some(token),
+            note,
+        )
+    };
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS latest (
             id INTEGER PRIMARY KEY CHECK (id = 1),
             snapshot TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS history (
+            captured_at TEXT PRIMARY KEY,
+            snapshot TEXT NOT NULL
         ) STRICT;",
     )?;
-    let schema = jsonschema::validator_for(&serde_json::from_str(SCHEMA)?)
-        .map_err(|error| error.to_string())?;
+    if demo {
+        fill_demo(&mut db, &schema)?;
+    }
 
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
     let port = listener.local_addr()?.port();
@@ -95,6 +131,7 @@ async fn main() -> Result<(), AnyError> {
         schema,
         token,
         hosts: [format!("127.0.0.1:{port}"), format!("localhost:{port}")],
+        https_host,
     });
 
     let router = Router::new()
@@ -102,13 +139,65 @@ async fn main() -> Result<(), AnyError> {
         .route("/style.css", get(style))
         .route("/app.js", get(script))
         .route("/api/snapshot", get(read_snapshot).put(write_snapshot))
+        .route("/api/history", get(read_history))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app);
 
     println!("Paceline is running at http://127.0.0.1:{port}/");
-    println!("Write token file: {}", token_path.display());
+    println!("{note}");
     axum::serve(listener, router).await?;
+    Ok(())
+}
+
+/// Lowercase DNS name with at least two labels. The last label must start with a
+/// letter, which rules out IP addresses.
+fn is_dns_name(name: &str) -> bool {
+    let label = |label: &str| {
+        (1..=63).contains(&label.len())
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    };
+    name.len() <= 253
+        && name.split('.').all(label)
+        && name
+            .rsplit_once('.')
+            .is_some_and(|(_, last)| last != "localhost" && last.as_bytes()[0].is_ascii_lowercase())
+}
+
+/// Seven days of made-up readings, one every half hour, ending now.
+fn fill_demo(db: &mut Connection, schema: &Validator) -> Result<(), AnyError> {
+    let now = Utc::now();
+    let text = |time: DateTime<Utc>| time.to_rfc3339_opts(SecondsFormat::Secs, true);
+    for step in (0..=7 * 48).rev() {
+        let captured = now - TimeDelta::minutes(30 * step);
+        // Window length and time left in minutes, then the share used by its end.
+        let quotas = [
+            ("sample-session", "Sample five-hour session", 300, 130, 70.0),
+            ("sample-week", "Sample week", 7 * 1440, 3500, 130.0),
+            ("sample-month", "Sample month", 30 * 1440, 16000, 80.0),
+        ]
+        .map(|(id, label, length, left, peak)| {
+            let left = (left + 30 * step) % length;
+            let elapsed = (length - left) as f64 / length as f64;
+            let end = captured + TimeDelta::minutes(left);
+            json!({
+                "id": id, "label": label, "unit": "percent", "limit": 100,
+                "used": (peak * elapsed.powf(1.2)).min(100.0).round(),
+                "window_start": text(end - TimeDelta::minutes(length)),
+                "window_end": text(end),
+            })
+        });
+        let body = json!({
+            "schema_version": 1, "synthetic": true,
+            "captured_at": text(captured), "quotas": quotas,
+        });
+        let (captured_at, json) = validate(schema, body.to_string().as_bytes())?;
+        save(db, &captured_at, &json)?;
+    }
     Ok(())
 }
 
@@ -161,7 +250,7 @@ fn load_or_create_token(path: &Path) -> Result<String, AnyError> {
     }
 }
 
-/// Refuses non-loopback hosts and cross-origin requests, then adds security headers.
+/// Refuses unknown hosts, remote writes and cross-origin requests, then adds security headers.
 async fn guard(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
     let mut response = match refusal(&app, &request) {
         Some(message) => (StatusCode::FORBIDDEN, message).into_response(),
@@ -190,12 +279,21 @@ fn refusal(app: &App, request: &Request) -> Option<&'static str> {
     let Some(host) = single(headers, "host") else {
         return Some("Exactly one Host header is required\n");
     };
-    let known = |name: &str| app.hosts.iter().any(|allowed| allowed == name);
-    if !known(host) || request.uri().authority().is_some_and(|a| !known(a.as_str())) {
+    let is_https_host = app.https_host.as_deref() == Some(host);
+    // A proxy such as Tailscale Serve passes on the Host its client chose, so a
+    // loopback Host counts as local only when no proxy forwarded the request.
+    let forwarded =
+        headers.contains_key("x-forwarded-for") || headers.contains_key("x-forwarded-host");
+    let is_local = app.hosts.iter().any(|allowed| allowed == host) && !forwarded;
+    if !(is_local || is_https_host) || request.uri().authority().is_some_and(|a| a != host) {
         return Some("Host is not allowed\n");
     }
+    if !is_local && request.method() != Method::GET && request.method() != Method::HEAD {
+        return Some("Writes are accepted only on this computer\n");
+    }
+    let scheme = if is_https_host { "https" } else { "http" };
     if headers.contains_key("origin")
-        && single(headers, "origin") != Some(format!("http://{host}").as_str())
+        && single(headers, "origin") != Some(format!("{scheme}://{host}").as_str())
     {
         return Some("Cross-origin requests are not allowed\n");
     }
@@ -203,7 +301,9 @@ fn refusal(app: &App, request: &Request) -> Option<&'static str> {
     let site = headers.get("sec-fetch-site");
     let same_origin = site.is_none_or(|site| site == "same-origin" || site == "none");
     let opens_page = request.uri().path() == "/"
-        && headers.get("sec-fetch-mode").is_some_and(|mode| mode == "navigate");
+        && headers
+            .get("sec-fetch-mode")
+            .is_some_and(|mode| mode == "navigate");
     if !same_origin && !opens_page {
         return Some("Cross-origin requests are not allowed\n");
     }
@@ -217,15 +317,24 @@ fn single<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 }
 
 async fn index() -> impl IntoResponse {
-    asset("text/html; charset=utf-8", include_str!("../static/index.html"))
+    asset(
+        "text/html; charset=utf-8",
+        include_str!("../static/index.html"),
+    )
 }
 
 async fn style() -> impl IntoResponse {
-    asset("text/css; charset=utf-8", include_str!("../static/style.css"))
+    asset(
+        "text/css; charset=utf-8",
+        include_str!("../static/style.css"),
+    )
 }
 
 async fn script() -> impl IntoResponse {
-    asset("text/javascript; charset=utf-8", include_str!("../static/app.js"))
+    asset(
+        "text/javascript; charset=utf-8",
+        include_str!("../static/app.js"),
+    )
 }
 
 fn asset(content_type: &'static str, body: &'static str) -> impl IntoResponse {
@@ -233,18 +342,50 @@ fn asset(content_type: &'static str, body: &'static str) -> impl IntoResponse {
 }
 
 async fn read_snapshot(State(app): State<Arc<App>>) -> Response {
+    read_json(&app, "SELECT snapshot FROM latest WHERE id = 1")
+}
+
+/// The last 7 days, thinned to the newest snapshot in each half hour (at most 337).
+async fn read_history(State(app): State<Arc<App>>) -> Response {
+    read_json(
+        &app,
+        "SELECT json_group_array(json(snapshot) ORDER BY newest) FROM (
+            SELECT max(captured_at) AS newest, snapshot FROM history
+            WHERE captured_at BETWEEN strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-7 days')
+                AND strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+            GROUP BY unixepoch(captured_at) / 1800
+        )",
+    )
+}
+
+fn read_json(app: &App, query: &str) -> Response {
     let found = app.db.lock().map_err(|_| ()).and_then(|db| {
-        db.query_row("SELECT snapshot FROM latest WHERE id = 1", [], |row| {
-            row.get::<_, String>(0)
-        })
-        .optional()
-        .map_err(|_| ())
+        db.query_row(query, [], |row| row.get::<_, String>(0))
+            .optional()
+            .map_err(|_| ())
     });
     match found {
         Ok(Some(json)) => ([(header::CONTENT_TYPE, "application/json")], json).into_response(),
         Ok(None) => StatusCode::NO_CONTENT.into_response(),
         Err(()) => (StatusCode::INTERNAL_SERVER_ERROR, "Storage error\n").into_response(),
     }
+}
+
+/// Replaces the latest snapshot and appends to the history, or does neither. The
+/// first snapshot with a given captured_at stays in the history.
+fn save(db: &mut Connection, captured_at: &str, json: &str) -> rusqlite::Result<()> {
+    let change = db.transaction()?;
+    change.execute(
+        "INSERT INTO latest (id, snapshot) VALUES (1, ?1)
+         ON CONFLICT (id) DO UPDATE SET snapshot = excluded.snapshot",
+        [json],
+    )?;
+    change.execute(
+        "INSERT INTO history (captured_at, snapshot) VALUES (?1, ?2)
+         ON CONFLICT (captured_at) DO NOTHING",
+        [captured_at, json],
+    )?;
+    change.commit()
 }
 
 async fn write_snapshot(State(app): State<Arc<App>>, request: Request) -> Response {
@@ -269,20 +410,16 @@ async fn write_snapshot(State(app): State<Arc<App>>, request: Request) -> Respon
         Ok(Err(rejection)) => return rejection.into_response(),
         Err(_) => return (StatusCode::REQUEST_TIMEOUT, "Body took too long\n").into_response(),
     };
-    let json = match validate(&app.schema, &body) {
-        Ok(json) => json,
+    let (captured_at, json) = match validate(&app.schema, &body) {
+        Ok(valid) => valid,
         Err(message) => {
             return (StatusCode::UNPROCESSABLE_ENTITY, format!("{message}\n")).into_response();
         }
     };
-    let saved = app.db.lock().is_ok_and(|db| {
-        db.execute(
-            "INSERT INTO latest (id, snapshot) VALUES (1, ?1)
-             ON CONFLICT (id) DO UPDATE SET snapshot = excluded.snapshot",
-            [json],
-        )
-        .is_ok()
-    });
+    let saved = app
+        .db
+        .lock()
+        .is_ok_and(|mut db| save(&mut db, &captured_at, &json).is_ok());
     if saved {
         StatusCode::NO_CONTENT.into_response()
     } else {
@@ -291,13 +428,16 @@ async fn write_snapshot(State(app): State<Arc<App>>, request: Request) -> Respon
 }
 
 fn authorized(app: &App, headers: &HeaderMap) -> bool {
-    single(headers, "authorization")
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .is_some_and(|token| token.as_bytes().ct_eq(app.token.as_bytes()).into())
+    let sent = single(headers, "authorization").and_then(|value| value.strip_prefix("Bearer "));
+    match (sent, &app.token) {
+        (Some(sent), Some(token)) => sent.as_bytes().ct_eq(token.as_bytes()).into(),
+        _ => false,
+    }
 }
 
-/// Checks the schema first, then the rules a JSON Schema cannot express.
-fn validate(schema: &Validator, body: &[u8]) -> Result<String, String> {
+/// Checks the schema first, then the rules a JSON Schema cannot express. Returns
+/// captured_at and the JSON to store.
+fn validate(schema: &Validator, body: &[u8]) -> Result<(String, String), String> {
     let value = serde_json::from_slice(body).map_err(|_| "Body is not valid JSON")?;
     if let Some(error) = schema.iter_errors(&value).next() {
         return Err(format!("Schema mismatch at \"{}\"", error.instance_path));
@@ -319,5 +459,6 @@ fn validate(schema: &Validator, body: &[u8]) -> Result<String, String> {
             return Err("captured_at must fall inside every quota window".into());
         }
     }
-    serde_json::to_string(&snapshot).map_err(|_| "Could not store the snapshot".into())
+    let json = serde_json::to_string(&snapshot).map_err(|_| "Could not store the snapshot")?;
+    Ok((snapshot.captured_at, json))
 }
