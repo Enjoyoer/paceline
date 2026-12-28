@@ -84,7 +84,7 @@ function plot(result) {
 
 // Splits one quota's readings into runs that may be joined by a line. A new quota
 // window, a drop, a snapshot without this quota or more than 6 hours without a
-// reading starts a new run. Reported window times may wobble by up to 5 minutes.
+// reading starts a new run. The times of one window may wobble by up to 5 minutes.
 function runs(id, history) {
   const result = [];
   let breaks = 0;
@@ -101,7 +101,8 @@ function runs(id, history) {
     const start = Date.parse(quota.window_start);
     const end = Date.parse(quota.window_end);
     const used = (quota.used / quota.limit) * 100;
-    const moved = last && Math.max(Math.abs(start - first.start), Math.abs(end - first.end)) > HOUR / 12;
+    const shift = last && Math.max(Math.abs(start - first.start), Math.abs(end - first.end));
+    const moved = last && (start >= last.end || shift > HOUR / 12);
     const point = { at, start, end, used };
     if (!last || moved) first = point;
     const broken = last && (moved || used < last.used);
