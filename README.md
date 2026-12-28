@@ -4,7 +4,7 @@ Paceline shows how much of each quota you have used, compared with using it even
 
 ## Try it
 
-You need Linux or macOS, Rust 1.85 or newer and a C compiler.
+You need Linux or macOS, Rust 1.89 or newer and a C compiler.
 
 ```sh
 cargo run --release --locked -- --demo
