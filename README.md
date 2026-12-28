@@ -17,11 +17,15 @@ The first start creates a private data directory at `~/.local/share/paceline` wi
 In a second terminal, from this directory, send the synthetic sample:
 
 ```sh
-printf 'Authorization: Bearer %s' "$(cat ~/.local/share/paceline/token)" |
-  curl --fail-with-body -X PUT http://127.0.0.1:4780/api/snapshot \
+awk '{ printf "Authorization: Bearer %s", $0 }' ~/.local/share/paceline/token |
+  curl -q --noproxy '*' --fail-with-body -X PUT http://127.0.0.1:4780/api/snapshot \
     -H @- -H 'Content-Type: application/json' \
     --data-binary @examples/synthetic-snapshot.json
 ```
+
+`awk` reads the token file and passes the header to `curl` on standard input, so the token is not in any command argument. Keep `-q` as the first option: it makes `curl` ignore your `.curlrc`. `--noproxy '*'` sends the request directly even if proxy variables are set.
+
+Do not add `-v`, `--trace` or `--trace-ascii`, run this under `strace` or another tracer, or send it through a proxy. Any of these can expose the token. Do not paste the token into a command or read it into a shell variable, where shell tracing or history can record it.
 
 Open <http://127.0.0.1:4780/>. The sample uses fixed past dates, so each card says that its quota has since reset. Reload the page after sending a new snapshot.
 
@@ -30,7 +34,9 @@ Open <http://127.0.0.1:4780/>. The sample uses fixed past dates, so each card sa
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `PACELINE_PORT` | `4780` | Port on `127.0.0.1` |
-| `PACELINE_DATA_DIR` | `~/.local/share/paceline` | Database and token. Keep it outside any Git checkout, with mode 700. |
+| `PACELINE_DATA_DIR` | `~/.local/share/paceline` | Absolute path of the directory for the database and token. See the rules below. |
+
+The data directory must be an absolute path that you trust and own, private to you (mode 700) and outside any Git checkout. Do not use a shared directory, or a path where any part is a symbolic link or can be changed by someone else. Run Paceline as your normal user, never with `sudo` or as root. The server checks the modes of the directory and token file, but not the rest of these rules.
 
 To replace the token, stop the server, delete the token file and start again.
 
@@ -50,7 +56,9 @@ gap       = used / limit - even pace
 
 ## Security
 
-The server listens only on `127.0.0.1`, accepts only loopback `Host` values and refuses cross-origin requests. The page loads no remote assets and never handles the token. Reading needs no token, so other users and programs on the same computer can read the snapshot. Do not put the server behind a proxy or expose it to a network.
+This is a demo. Use it only with synthetic or non-sensitive data: SQLite stores the snapshot as plain, unencrypted text, and reading it over HTTP needs no token.
+
+The server listens only on `127.0.0.1`, accepts only loopback `Host` values and refuses cross-origin requests. The page loads no remote assets and never handles the token. Any user or program on the same computer can read the snapshot. Do not put the server behind a proxy or expose it to a network.
 
 ## License
 
