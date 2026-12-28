@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Paceline quota snapshot",
+  "description": "Usage of one or more quotas at a single moment. Do not include account identifiers. The server also requires unique quota ids, real calendar dates, and window_start <= captured_at <= window_end with window_start < window_end.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "synthetic", "captured_at", "quotas"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "synthetic": {
+      "description": "True when the values are made up. The page labels them as sample data.",
+      "type": "boolean"
+    },
+    "captured_at": { "$ref": "#/$defs/timestamp" },
+    "quotas": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 24,
+      "items": { "$ref": "#/$defs/quota" }
+    }
+  },
+  "$defs": {
+    "timestamp": {
+      "description": "UTC time in whole seconds, for example 2026-01-15T12:00:00Z.",
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-5][0-9]Z$"
+    },
+    "quota": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "label", "unit", "used", "limit", "window_start", "window_end"],
+      "properties": {
+        "id": {
+          "description": "Stable name for this quota, unique within the snapshot.",
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,39}$"
+        },
+        "label": { "type": "string", "minLength": 1, "maxLength": 60, "pattern": "[^ ]" },
+        "unit": { "type": "string", "minLength": 1, "maxLength": 20, "pattern": "[^ ]" },
+        "used": {
+          "description": "Amount used so far. It may exceed the limit.",
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1000000000000
+        },
+        "limit": { "type": "number", "minimum": 0.001, "maximum": 1000000000000 },
+        "window_start": { "$ref": "#/$defs/timestamp" },
+        "window_end": { "$ref": "#/$defs/timestamp" }
+      }
+    }
+  }
+}

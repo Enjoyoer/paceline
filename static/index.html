@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Paceline</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header>
+    <p class="name">Paceline</p>
+    <h1 id="summary" role="status">Reading the latest snapshot</h1>
+    <p id="captured"></p>
+    <p id="sample" hidden>Synthetic sample data. These are not real quotas.</p>
+  </header>
+  <main id="quotas" aria-label="Quotas"></main>
+  <footer id="legend" hidden>
+    <p>The yellow line is an even pace: the same amount used every hour until the quota resets. A marker above the line is using quota faster than that.</p>
+  </footer>
+  <noscript><p>Turn on JavaScript to see your quotas.</p></noscript>
+</body>
+</html>
